@@ -250,16 +250,18 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
             cap = current_platform.get_device_capability()
             cap_str = cap.as_version_str() if cap is not None else "unknown"
             dev = current_platform.get_device_name()
+            # Below SM89 the decode kernels read an fp8_e4m3 cache as bytes and
+            # decode it in software (see _e4m3_bytes_to_float32), so SM80+ works.
             if self.kv_cache_dtype.startswith("fp8") and not (
-                current_platform.has_device_capability(89)
+                current_platform.has_device_capability(80)
             ):
                 suggested = (
                     "float16" if (cap is None or cap.to_int() < 80) else "bfloat16"
                 )
                 raise ValueError(
                     f"FP8 KV cache is not supported by the Triton MLA backend "
-                    f"on {dev} (compute capability {cap_str}); native FP8 "
-                    f"(fp8e4nv) requires SM89+. Re-run with "
+                    f"on {dev} (compute capability {cap_str}); it "
+                    f"requires SM80+. Re-run with "
                     f"--kv-cache-dtype {suggested}."
                 )
             if self.kv_cache_dtype == "bfloat16" and not (

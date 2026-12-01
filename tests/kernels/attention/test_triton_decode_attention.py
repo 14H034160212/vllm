@@ -7,11 +7,14 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.triton_utils import triton
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.ops import triton_decode_attention as tda
-from vllm.v1.attention.ops.triton_decode_attention import decode_attention_fwd
+from vllm.v1.attention.ops.triton_decode_attention import (
+    _e4m3_bytes_to_float32,
+    decode_attention_fwd,
+)
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -120,6 +123,22 @@ def _quantize_to_fp8(tensor: torch.Tensor):
     return fp8_tensor, scale
 
 
+@triton.jit
+def _decode_e4m3_bytes_kernel(x_ptr, o_ptr, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    tl.store(o_ptr + offs, _e4m3_bytes_to_float32(tl.load(x_ptr + offs)))
+
+
+def test_e4m3_bytes_to_float32_is_exact():
+    """The software fp8_e4m3fn decode matches PyTorch for every finite code."""
+    codes = torch.arange(256, dtype=torch.uint8, device=DEVICE_TYPE)
+    ref = codes.view(torch.float8_e4m3fn).to(torch.float32)
+    out = torch.empty(256, dtype=torch.float32, device=DEVICE_TYPE)
+    _decode_e4m3_bytes_kernel[(1,)](codes, out, 256)
+    finite = ~ref.isnan()
+    assert torch.equal(out[finite], ref[finite])
+
+
 @pytest.mark.parametrize("B", [3])
 @pytest.mark.parametrize("L", [1025])
 @pytest.mark.parametrize("H_Q", [32])
@@ -128,7 +147,12 @@ def _quantize_to_fp8(tensor: torch.Tensor):
 @pytest.mark.parametrize("D_V", [128, 512])
 @pytest.mark.parametrize("CACHE_SIZE", [16384])
 @pytest.mark.parametrize("PAGE_SIZE", [1, 16])
-def test_decode_attention_fp8(B, L, H_Q, H_KV, D_QK, D_V, CACHE_SIZE, PAGE_SIZE):
+# KV_AS_BYTES passes the fp8 cache as uint8, which forces the software decode
+# that GPUs below SM89 use (Triton has no fp8e4nv conversion there).
+@pytest.mark.parametrize("KV_AS_BYTES", [False, True])
+def test_decode_attention_fp8(
+    B, L, H_Q, H_KV, D_QK, D_V, CACHE_SIZE, PAGE_SIZE, KV_AS_BYTES
+):
     """Test FP8 KV cache path: quantize K/V to FP8, run kernel with scales,
     and compare against BF16 reference output."""
     assert CACHE_SIZE % PAGE_SIZE == 0
@@ -195,6 +219,8 @@ def test_decode_attention_fp8(B, L, H_Q, H_KV, D_QK, D_V, CACHE_SIZE, PAGE_SIZE)
     # --- FP8 path ---
     k_fp8, k_scale = _quantize_to_fp8(k_bf16)
     v_fp8, v_scale = _quantize_to_fp8(v_bf16)
+    if KV_AS_BYTES:
+        k_fp8, v_fp8 = k_fp8.view(torch.uint8), v_fp8.view(torch.uint8)
 
     o_fp8 = torch.zeros(B, H_Q, D_V, dtype=dtype, device=DEVICE_TYPE)
     lse_fp8 = torch.zeros(B, H_Q, dtype=dtype, device=DEVICE_TYPE)

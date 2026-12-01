@@ -78,6 +78,21 @@ def _page_stride(buf, page_size):
 
 
 @triton.jit
+def _e4m3_bytes_to_float32(x):
+    """Decode float8_e4m3fn values loaded as uint8.
+
+    Used on GPUs whose Triton has no fp8e4nv conversion (SM < 89). The sign and
+    the 7 exponent/mantissa bits move to their bfloat16 positions, and the
+    exponent bias is corrected by multiplying with 2**(127 - 7). This is exact
+    for every finite e4m3fn value, subnormals included. NaN codes are not
+    preserved (the KV cache never stores them).
+    """
+    b = x.to(tl.uint16)
+    h = ((b & 0x80) << 8) | ((b & 0x7F) << 4)
+    return h.to(tl.bfloat16, bitcast=True).to(tl.float32) * 1.329227995784916e36
+
+
+@triton.jit
 def _fwd_kernel_stage1(
     Q,
     K_Buffer,
@@ -166,6 +181,8 @@ def _fwd_kernel_stage1(
             )
             if k.dtype.is_fp8():
                 k = (k.to(tl.float32) * ks).to(q.dtype)
+            elif k.dtype == tl.uint8:
+                k = (_e4m3_bytes_to_float32(k) * ks).to(q.dtype)
             qk = tl.sum(q[None, :] * k, 1)
             qk *= sm_scale
 
@@ -188,6 +205,8 @@ def _fwd_kernel_stage1(
             )
             if v.dtype.is_fp8():
                 v = (v.to(tl.float32) * vs).to(q.dtype)
+            elif v.dtype == tl.uint8:
+                v = (_e4m3_bytes_to_float32(v) * vs).to(q.dtype)
 
             n_e_max = tl.maximum(tl.max(qk, 0), e_max)
             re_scale = tl.exp(e_max - n_e_max)
@@ -439,6 +458,8 @@ def _fwd_grouped_kernel_stage1(
 
             if k.dtype.is_fp8():
                 k = (k.to(tl.float32) * ks).to(q.dtype)
+            elif k.dtype == tl.uint8:
+                k = (_e4m3_bytes_to_float32(k) * ks).to(q.dtype)
             qk = tl.dot(q, tl.trans(k.to(q.dtype)))
             if BLOCK_DPE > 0:
                 offs_buf_kpe = kv_off_k[:, None] + base_offs_kpe
@@ -450,6 +471,8 @@ def _fwd_grouped_kernel_stage1(
                 )
                 if kpe.dtype.is_fp8():
                     kpe = (kpe.to(tl.float32) * ks).to(qpe.dtype)
+                elif kpe.dtype == tl.uint8:
+                    kpe = (_e4m3_bytes_to_float32(kpe) * ks).to(qpe.dtype)
                 qk += tl.dot(qpe, tl.trans(kpe.to(qpe.dtype)))
             qk *= sm_scale
 
@@ -473,6 +496,8 @@ def _fwd_grouped_kernel_stage1(
                 )
                 if v.dtype.is_fp8():
                     v = (v.to(tl.float32) * vs).to(q.dtype)
+                elif v.dtype == tl.uint8:
+                    v = (_e4m3_bytes_to_float32(v) * vs).to(q.dtype)
             else:
                 v = k
 
@@ -907,6 +932,18 @@ def decode_attention_fwd_grouped(
     )
 
 
+def _fp8_kv_as_bytes(buf):
+    """On GPUs below SM89, Triton cannot convert float8_e4m3fn; pass the cache as
+    uint8 so the kernels decode it with `_e4m3_bytes_to_float32`."""
+    if (
+        buf.dtype == torch.float8_e4m3fn
+        and current_platform.is_cuda()
+        and not current_platform.has_device_capability(89)
+    ):
+        return buf.view(torch.uint8)
+    return buf
+
+
 def decode_attention_fwd(
     q,
     k_buffer,
@@ -934,6 +971,8 @@ def decode_attention_fwd(
     if v_scale is None:
         v_scale = torch.tensor(1.0, dtype=torch.float32, device=q.device)
 
+    k_buffer = _fp8_kv_as_bytes(k_buffer)
+    v_buffer = _fp8_kv_as_bytes(v_buffer)
     kv_group_num = q.shape[1] // v_buffer.shape[-2]
 
     if kv_group_num == 1:
@@ -1242,6 +1281,11 @@ def _fwd_verify_kernel_stage1(
                     k1 = k1.to(tl.float32) * ks
                     v = v.to(tl.float32) * ks
                     kpe = kpe.to(tl.float32) * ks
+                elif v.dtype == tl.uint8:
+                    k0 = _e4m3_bytes_to_float32(k0) * ks
+                    k1 = _e4m3_bytes_to_float32(k1) * ks
+                    v = _e4m3_bytes_to_float32(v) * ks
+                    kpe = _e4m3_bytes_to_float32(kpe) * ks
                 qk = tl.dot(q, k0.to(q.dtype))
                 qk = tl.dot(q1, k1.to(q.dtype), qk)
                 if BLOCK_DPE > 0:
@@ -1276,6 +1320,8 @@ def _fwd_verify_kernel_stage1(
                 )
                 if k.dtype.is_fp8():
                     k = (k.to(tl.float32) * ks).to(q.dtype)
+                elif k.dtype == tl.uint8:
+                    k = (_e4m3_bytes_to_float32(k) * ks).to(q.dtype)
                 k = k.to(q.dtype)
                 qk = tl.dot(q, k)
                 # MLA reads V from the latent K tile.
@@ -1288,6 +1334,8 @@ def _fwd_verify_kernel_stage1(
                     )
                     if kpe.dtype.is_fp8():
                         kpe = (kpe.to(tl.float32) * ks).to(qpe.dtype)
+                    elif kpe.dtype == tl.uint8:
+                        kpe = (_e4m3_bytes_to_float32(kpe) * ks).to(qpe.dtype)
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 qk *= sm_scale_log2
                 qk = tl.where(offs_n[None, :] < row_end[:, None], qk, float("-inf"))
@@ -1511,6 +1559,8 @@ def decode_attention_fwd_verify(
 
     """
     cfg = select_verify_config(q.shape[0] // qlen, qlen, q.shape[1])
+    k_buffer = _fp8_kv_as_bytes(k_buffer)
+    v_buffer = _fp8_kv_as_bytes(v_buffer)
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
     assert k_buffer.shape[-2] == 1, "verify path expects a single latent KV head"
