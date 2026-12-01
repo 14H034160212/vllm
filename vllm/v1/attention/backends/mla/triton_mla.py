@@ -34,6 +34,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.ops.triton_decode_attention import (
     _decode_grouped_att_m_fwd,
     _decode_softmax_reducev_fwd,
+    _fp8_kv_as_bytes,
     decode_attention_fwd,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
@@ -308,15 +309,16 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         """Register the split-KV decode kernels for a bound KV cache.
 
         Mirrors forward_mqa's launch: MLAAttention views a uint8 fp8 cache as
-        fp8, num_kv_splits is any value `_compute_num_kv_splits` can select
-        up to max_model_len (clamped to the sliding window), and the query
-        keeps the model dtype.
+        fp8 (decode_attention_fwd passes it back as bytes below SM89),
+        num_kv_splits is any value `_compute_num_kv_splits` can select up to
+        max_model_len (clamped to the sliding window), and the query keeps the
+        model dtype.
         """
         if is_quantized_kv_cache(kv_cache_dtype) and kv_cache_dtype not in (
             "fp8_ds_mla",
             "nvfp4_ds_mla",
         ):
-            kv_cache = kv_cache.view(current_platform.fp8_dtype())
+            kv_cache = _fp8_kv_as_bytes(kv_cache.view(current_platform.fp8_dtype()))
         if envs.VLLM_BATCH_INVARIANT:
             num_kv_splits: tuple[int, ...] = (1,)
         else:
